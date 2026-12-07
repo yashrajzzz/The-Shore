@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { ListMusic, Loader2, Plus } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ListMusic, Loader2, Plus, X } from 'lucide-react';
 import { listPlaylists, addPlaylistToQueue } from '@/app/actions/playlists';
 import { type Playlist } from '@/utils/playlists';
 
@@ -26,6 +26,26 @@ export function AddPlaylistToQueue({ roomId }: { roomId: string }) {
     return () => clearTimeout(timer);
   }, [isOpen]);
 
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isOpen]);
+
   const handleAdd = async (playlist: Playlist) => {
     setAddingId(playlist.id);
     setError('');
@@ -43,13 +63,14 @@ export function AddPlaylistToQueue({ roomId }: { roomId: string }) {
   };
 
   return (
-    <div className="relative">
+    <div className="relative" ref={containerRef}>
       <button
         type="button"
         onClick={() => setIsOpen((v) => { if (!v) setAddedId(null); return !v; })}
         className="w-full flex items-center justify-center gap-1.5 bg-paper border-2 border-ink rounded-xl px-3 py-2 text-[11px] font-mono font-bold shadow-[2px_2px_0_var(--color-ink)] hover:translate-y-px hover:shadow-[1px_1px_0_var(--color-ink)] transition-all"
       >
         <ListMusic size={13} /> Add a Playlist to Queue
+        {isOpen && <X size={13} className="ml-auto" aria-label="Close" />}
       </button>
 
       {isOpen && (

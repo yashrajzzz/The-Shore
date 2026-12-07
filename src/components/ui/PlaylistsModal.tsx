@@ -9,6 +9,7 @@ import { Window } from './Window';
 import { Button } from './Button';
 import { ConfirmDialog } from './ConfirmDialog';
 import { SongSearch } from './SongSearch';
+import { ImportPlaylist } from './ImportPlaylist';
 import {
   listPlaylists,
   createPlaylist,
@@ -329,6 +330,8 @@ export function PlaylistsModal() {
                     {error && (
                       <div className="bg-pink border-2 border-ink p-2 rounded text-xs text-center">{error}</div>
                     )}
+
+                    <ImportPlaylist disabled={playlists.length >= MAX_PLAYLISTS} onImported={load} />
 
                     {isLoading ? (
                       <div className="flex items-center justify-center py-8">

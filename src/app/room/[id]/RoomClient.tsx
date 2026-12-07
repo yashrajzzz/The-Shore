@@ -1,9 +1,9 @@
 'use client';
-import { useEffect, useState, useRef, useCallback } from 'react';
+import { useEffect, useState, useRef, useCallback, useSyncExternalStore } from 'react';
 import NextImage from 'next/image';
 import { createClient } from '@/utils/supabase/client';
 import type { RealtimeChannel } from '@supabase/supabase-js';
-import { addToQueue, playNextSong, playSongNow, setPlayPause, sendMessage, removeFromQueue, destroyRoom, reorderQueue, moveQueueItem } from '@/app/actions/rooms';
+import { addToQueue, playNextSong, playSongNow, setPlayPause, sendMessage, removeFromQueue, destroyRoom, reorderQueue, moveQueueItem, voteSkip, setDj, setDjMode } from '@/app/actions/rooms';
 import { setGlobalBackground, usePersonalBackground } from '@/components/ui/GlobalBackground';
 import { BackgroundPicker } from '@/components/ui/BackgroundPicker';
 import { MAX_BACKGROUNDS_PER_FOLDER } from '@/utils/backgrounds';
@@ -33,8 +33,42 @@ type Room = {
   current_song_artist?: string;
   current_song_artwork?: string;
   current_queue_id?: string | number | null;
+  // Roles: the host plus any DJs the host picked. With dj_mode on, only they
+  // control playback; everyone else votes (skip_votes).
+  dj_ids?: string[];
+  dj_mode?: boolean;
+  skip_votes?: string[];
   [k: string]: unknown;
 };
+
+const REACTIONS = ['❤️', '🔥', '👏', '😂', '🎶', '😮'];
+// Personal volume lives in localStorage, which the server can't see. Reading it
+// through useSyncExternalStore (server snapshot: 100) keeps the first render
+// identical on server and browser, then switches to the saved value without a
+// hydration mismatch.
+const volumeListeners = new Set<() => void>();
+let volumeInMemory: number | null = null; // used if localStorage is unavailable
+function readVolume(): number {
+  if (volumeInMemory !== null) return volumeInMemory;
+  try {
+    const raw = localStorage.getItem('shore_volume');
+    const v = Number(raw);
+    return raw === null || !Number.isFinite(v) ? 100 : Math.min(100, Math.max(0, v));
+  } catch {
+    return 100;
+  }
+}
+function subscribeVolume(cb: () => void) {
+  volumeListeners.add(cb);
+  return () => { volumeListeners.delete(cb); };
+}
+function writeVolume(v: number) {
+  volumeInMemory = v;
+  try { localStorage.setItem('shore_volume', String(v)); } catch { /* ignore */ }
+  volumeListeners.forEach(l => l());
+}
+
+type FloatingReaction = { id: number; emoji: string; left: number; dx: number };
 
 type AppUser = { id?: string; email?: string; display_name?: string };
 
@@ -66,20 +100,10 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
   }, []);
   const ytPlayerRef = useRef<YouTubePlayerHandle>(null);
   // Personal volume (0-100): only affects this listener, remembered on this device.
-  const [volume, setVolumeState] = useState(() => {
-    try {
-      const v = Number(localStorage.getItem('shore_volume'));
-      return Number.isFinite(v) && localStorage.getItem('shore_volume') !== null ? Math.min(100, Math.max(0, v)) : 100;
-    } catch {
-      return 100;
-    }
-  });
-  const lastVolumeRef = useRef(volume || 100);
-  const setVolume = useCallback((v: number) => {
-    setVolumeState(v);
-    if (v > 0) lastVolumeRef.current = v;
-    try { localStorage.setItem('shore_volume', String(v)); } catch { /* ignore */ }
-  }, []);
+  const volume = useSyncExternalStore(subscribeVolume, readVolume, () => 100);
+  const lastVolumeRef = useRef(100);
+  useEffect(() => { if (volume > 0) lastVolumeRef.current = volume; }, [volume]);
+  const setVolume = writeVolume;
   // Tracks the play/pause state the user last asked for, so rapid clicks
   // coalesce into a single in-flight request instead of flooding the server,
   // and so a realtime echo of an already-superseded state doesn't flicker the UI.
@@ -125,6 +149,11 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
   const userIdStr = String((user && (user as AppUser).id) ?? '');
   const userEmailStr = String((user && (user as AppUser).email) ?? '');
   const userDisplayName = (user as AppUser).display_name || userEmailStr.split('@')[0] || 'Anonymous';
+  // Roles. Everyone controls playback unless the host turns on DJ mode, then
+  // only the host and the DJs they picked do.
+  const isHost = room.created_by === userIdStr;
+  const isDj = Array.isArray(room.dj_ids) && room.dj_ids.includes(userIdStr);
+  const canControl = !room.dj_mode || isHost || isDj;
   // Stable ref for created_by — never changes for a given room, avoids
   // putting room.created_by in the realtime useEffect dep array which would
   // cause subscription churn on every room state update.
@@ -132,6 +161,32 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
   const bgCount = myBackgrounds.length;
   const [listeners, setListeners] = useState<Listener[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
+
+  // Skip votes: only people still in the room count, and a majority of them skips.
+  const listenerIds = listeners.map(l => String((l as Record<string, unknown>).user_id ?? '')).filter(Boolean);
+  const listenerIdsRef = useRef<string[]>([]);
+  useEffect(() => { listenerIdsRef.current = listenerIds; });
+  const skipVotes = (Array.isArray(room.skip_votes) ? room.skip_votes : []).filter(id => listenerIds.includes(id));
+  const skipsNeeded = Math.floor(Math.max(listenerIds.length, 1) / 2) + 1;
+  const hasVotedSkip = skipVotes.includes(userIdStr);
+
+  // Emoji reactions: broadcast only (nothing is stored), drifting up over the room.
+  const [reactions, setReactions] = useState<FloatingReaction[]>([]);
+  const reactionIdRef = useRef(0);
+  const lastReactionAtRef = useRef(0);
+  const showReaction = useCallback((emoji: string) => {
+    const id = ++reactionIdRef.current;
+    const floater: FloatingReaction = { id, emoji, left: 12 + Math.random() * 76, dx: Math.round((Math.random() - 0.5) * 120) };
+    setReactions(prev => [...prev.slice(-39), floater]);
+    setTimeout(() => setReactions(prev => prev.filter(r => r.id !== id)), 2500);
+  }, []);
+  const sendReaction = useCallback((emoji: string) => {
+    const now = Date.now();
+    if (now - lastReactionAtRef.current < 150) return; // don't let a held key flood the room
+    lastReactionAtRef.current = now;
+    showReaction(emoji);
+    roomChannelRef.current?.send({ type: 'broadcast', event: 'reaction', payload: { emoji } });
+  }, [showReaction]);
 
   // Chat State
   const [messages, setMessages] = useState<Message[]>([]);
@@ -245,6 +300,10 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
         // any) so it doesn't fight with this update.
         desiredPlayingRef.current = null;
         setRoom(prev => ({ ...prev, is_playing: m.payload!.is_playing }));
+      })
+      .on('broadcast', { event: 'reaction' }, (msg: unknown) => {
+        const emoji = (msg as { payload?: { emoji?: unknown } }).payload?.emoji;
+        if (typeof emoji === 'string' && REACTIONS.includes(emoji)) showReaction(emoji);
       })
       .on('broadcast', { event: 'request_sync' }, () => {
         // If we are the host, reply with our current playback position
@@ -412,7 +471,60 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
     if (res?.error) { alert("Failed: " + res.error); setMessages(prev => prev.filter(m => m.id !== messageId)); }
   };
 
+  // Listeners in a DJ-mode room can't skip outright; the skip button votes instead.
+  const handleVoteSkip = useCallback(async () => {
+    const queueId = currentQueueIdRef.current;
+    if (queueId == null) return;
+    setRoom(prev => {
+      const votes = Array.isArray(prev.skip_votes) ? prev.skip_votes : [];
+      return votes.includes(userIdStr) ? prev : { ...prev, skip_votes: [...votes, userIdStr] };
+    });
+    const res = await voteSkip(roomIdStr, queueId);
+    if (res?.error) {
+      setRoom(prev => ({ ...prev, skip_votes: (Array.isArray(prev.skip_votes) ? prev.skip_votes : []).filter(v => v !== userIdStr) }));
+      alert(res.error);
+      return;
+    }
+    if (res?.stale) return; // the song already changed
+    const present = listenerIdsRef.current;
+    const counted = (res?.votes ?? []).filter(v => present.includes(v)).length;
+    if (counted >= Math.floor(Math.max(present.length, 1) / 2) + 1) {
+      // Majority reached: advance, tied to this song so only the first caller wins.
+      await playNextSong(roomIdStr, queueId);
+    }
+  }, [roomIdStr, userIdStr]);
+
+  // The host's client also watches for the majority, so the skip still happens
+  // when it is reached by someone leaving rather than by a vote.
+  useEffect(() => {
+    if (!isHost || skipVotes.length === 0 || skipVotes.length < skipsNeeded) return;
+    const queueId = room.current_queue_id;
+    if (queueId == null) return;
+    playNextSong(roomIdStr, queueId);
+  }, [isHost, skipVotes.length, skipsNeeded, room.current_queue_id, roomIdStr]);
+
+  const [roleBusy, setRoleBusy] = useState<string | null>(null);
+  const handleToggleDj = useCallback(async (targetUserId: string, makeDj: boolean) => {
+    setRoleBusy(targetUserId);
+    const res = await setDj(roomIdStr, targetUserId, makeDj);
+    if (res?.error) alert(res.error);
+    setRoleBusy(null);
+  }, [roomIdStr]);
+  const handleToggleDjMode = useCallback(async () => {
+    const next = !room.dj_mode;
+    setRoom(prev => ({ ...prev, dj_mode: next }));
+    const res = await setDjMode(roomIdStr, next);
+    if (res?.error) {
+      alert(res.error);
+      setRoom(prev => ({ ...prev, dj_mode: !next }));
+    }
+  }, [roomIdStr, room.dj_mode]);
+
   const handleNextSong = useCallback(async () => {
+    if (!canControl) {
+      if (!hasVotedSkip) handleVoteSkip();
+      return;
+    }
     // Immediately clear the current song state so:
     // 1. performSync won't seek the new song using the old song's startedAt
     // 2. The UI instantly reflects "loading next song" instead of showing stale info
@@ -431,11 +543,12 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
     const res = await playNextSong(roomIdStr);
     if (res?.error) alert(res.error);
     if (res?.error || res?.message) setPendingSong(false);
-  }, [roomIdStr]);
+  }, [roomIdStr, canControl, hasVotedSkip, handleVoteSkip]);
 
   // Handle seek broadcast: when a user seeks the progress bar, update
   // current_song_started_at so all participants sync to the new position.
   const handleSeek = useCallback(async (seekTimeSeconds: number) => {
+    if (!canControl) return;
     // Compute a new started_at as if the song started `seekTimeSeconds` ago
     const newStartedAt = new Date(Date.now() - seekTimeSeconds * 1000).toISOString();
     // Optimistically update local state
@@ -449,7 +562,7 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
     // Persist to DB so late-joiners pick it up via realtime
     const supabase = (await import('@/utils/supabase/client')).createClient();
     await supabase.from('rooms').update({ current_song_started_at: newStartedAt }).eq('id', roomIdStr);
-  }, [roomIdStr]);
+  }, [roomIdStr, canControl]);
 
   const sendPlayPause = useCallback(async (initial: boolean): Promise<void> => {
     togglingPlayRef.current = true;
@@ -488,7 +601,7 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
     // While previewing, the room's player is muted/paused locally without
     // touching shared state — don't let this (including hardware media
     // keys, which bypass the disabled button) flip the real room state.
-    if (isPreviewing) return;
+    if (isPreviewing || !canControl) return;
     const desiredPlaying = !room.is_playing;
 
     // Optimistically flip local room state so the icon and the player (which
@@ -501,7 +614,7 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
 
     if (togglingPlayRef.current) return;
     sendPlayPause(desiredPlaying);
-  }, [room.is_playing, sendPlayPause, isPreviewing]);
+  }, [room.is_playing, sendPlayPause, isPreviewing, canControl]);
 
   // Every listener's player fires "ended" at once; passing which song ended
   // lets the server apply only the first and ignore the rest.
@@ -544,7 +657,6 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
   // Loading = waiting on the server for the next song, or the player is still
   // fetching/buffering a song the room is supposed to be playing.
   const songLoading = !isPreviewing && !playbackError && (pendingSong || Boolean(currentVideoId && room.is_playing && (ytState === -1 || ytState === 3)));
-  const isHost = room.created_by === (user as AppUser).id;
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const doLeave = async () => {
@@ -673,13 +785,16 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
                 <SkipBack size={16} />
               </button>
               <button onClick={handleTogglePlay}
-                disabled={isPreviewing}
-                title={isPreviewing ? 'Stop the preview to control room playback' : undefined}
-                className={`w-12 h-12 rounded-full border-[2.5px] border-ink bg-yellow flex items-center justify-center shadow-[3px_3px_0_var(--color-ink)] transition-transform ${isPreviewing ? 'opacity-40 cursor-not-allowed' : 'hover:bg-yellow/80 hover:translate-y-px hover:shadow-[2px_2px_0_var(--color-ink)]'}`}>
+                disabled={isPreviewing || !canControl}
+                title={isPreviewing ? 'Stop the preview to control room playback' : !canControl ? 'Only the host and DJs can play or pause' : undefined}
+                className={`w-12 h-12 rounded-full border-[2.5px] border-ink bg-yellow flex items-center justify-center shadow-[3px_3px_0_var(--color-ink)] transition-transform ${isPreviewing || !canControl ? 'opacity-40 cursor-not-allowed' : 'hover:bg-yellow/80 hover:translate-y-px hover:shadow-[2px_2px_0_var(--color-ink)]'}`}>
                 {room.is_playing ? <Pause size={20} className="fill-current" /> : <Play size={20} className="fill-current ml-1" />}
               </button>
               <button onClick={handleNextSong}
-                className="w-10 h-10 sm:w-9 sm:h-9 rounded-full border-[2.5px] border-ink bg-paper flex items-center justify-center hover:bg-teal-1 text-xs shadow-[2px_2px_0_var(--color-ink)] transition-transform hover:translate-y-px hover:shadow-[1px_1px_0_var(--color-ink)]">
+                disabled={!canControl && (hasVotedSkip || !currentVideoId)}
+                aria-label={canControl ? 'Next song' : 'Vote to skip'}
+                title={canControl ? 'Next song' : hasVotedSkip ? 'You voted to skip' : `Vote to skip (${skipVotes.length}/${skipsNeeded})`}
+                className={`w-10 h-10 sm:w-9 sm:h-9 rounded-full border-[2.5px] border-ink flex items-center justify-center hover:bg-teal-1 text-xs shadow-[2px_2px_0_var(--color-ink)] transition-transform hover:translate-y-px hover:shadow-[1px_1px_0_var(--color-ink)] disabled:cursor-not-allowed disabled:hover:translate-y-0 ${!canControl && hasVotedSkip ? 'bg-coral/70' : 'bg-paper'}`}>
                 <SkipForward size={16} />
               </button>
             </div>
@@ -687,8 +802,30 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
 
           {/* Song Progress Visualizer */}
           {currentVideoId && (
-            <SongProgressBar ytPlayerRef={ytPlayerRef} isPlaying={Boolean(room.is_playing)} onSeek={handleSeek} />
+            <SongProgressBar ytPlayerRef={ytPlayerRef} isPlaying={Boolean(room.is_playing)} onSeek={handleSeek} readOnly={!canControl} />
           )}
+
+          {/* Skip votes (only shown while someone has voted) */}
+          {currentVideoId && skipVotes.length > 0 && (
+            <div className="text-center text-[10px] font-mono font-bold text-ink-soft" role="status">
+              {skipVotes.length}/{skipsNeeded} votes to skip{hasVotedSkip ? ' · you voted' : ''}
+            </div>
+          )}
+
+          {/* Reactions */}
+          <div className="flex items-center justify-between gap-1" role="group" aria-label="Send a reaction">
+            {REACTIONS.map(emoji => (
+              <button
+                key={emoji}
+                type="button"
+                onClick={() => sendReaction(emoji)}
+                aria-label={`React ${emoji}`}
+                className="h-8 w-8 sm:h-7 sm:w-7 shrink-0 rounded-full text-base leading-none flex items-center justify-center hover:bg-ink/10 active:scale-125 transition-transform"
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
 
           {/* Volume (only for you) */}
           <div data-tour="volume" className="flex items-center gap-2">
@@ -712,6 +849,19 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
             />
           </div>
         </div>
+      </div>
+
+      {/* Floating reactions */}
+      <div aria-hidden className="pointer-events-none absolute inset-0 z-[45] overflow-hidden">
+        {reactions.map(r => (
+          <span
+            key={r.id}
+            className="shore-reaction absolute bottom-48 text-3xl sm:text-4xl select-none"
+            style={{ left: `${r.left}%`, ['--dx' as string]: `${r.dx}px` }}
+          >
+            {r.emoji}
+          </span>
+        ))}
       </div>
 
       {confirmLeave && (
@@ -753,17 +903,59 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
         <div className="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col">
           {activeTab === 'listeners' && (
             <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
-              {listeners.map((listener, idx) => (
-                <div key={idx} className="flex items-center gap-3 border-2 border-ink rounded-xl p-3 bg-cream/80 shadow-[3px_3px_0_var(--color-ink)]">
-                  <div className="w-10 h-10 rounded-full border-2 border-ink bg-coral flex items-center justify-center font-bold font-mono uppercase">
-                    {(listener.display_name || listener.email)?.[0]?.toUpperCase() || '?'}
-                  </div>
-                  <div className="overflow-hidden">
-                    <b className="text-xs block truncate font-mono">{listener.display_name || ((listener.email && typeof listener.email === 'string') ? listener.email.split('@')[0] : 'Anonymous')}</b>
-                    <span className="text-[10px] text-ink-soft font-mono">{listener.is_host ? 'Host' : 'Listener'}</span>
+              {/* DJ mode: host switch, or a note for everyone else */}
+              {isHost ? (
+                <div className="border-2 border-ink rounded-xl p-3 bg-paper/70 shadow-[3px_3px_0_var(--color-ink)]">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <b className="text-xs font-mono block">DJ mode</b>
+                      <span className="text-[10px] text-ink-soft font-mono leading-snug block">
+                        {room.dj_mode ? 'Only you and DJs control playback. Everyone else can add songs and vote to skip.' : 'Off: everyone controls playback.'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(room.dj_mode)}
+                      aria-label="DJ mode"
+                      onClick={handleToggleDjMode}
+                      className={`relative h-6 w-11 shrink-0 rounded-full border-2 border-ink transition-colors ${room.dj_mode ? 'bg-teal-2' : 'bg-paper'}`}
+                    >
+                      <span className={`absolute top-0.5 h-4 w-4 rounded-full border-2 border-ink bg-cream transition-all ${room.dj_mode ? 'left-[22px]' : 'left-0.5'}`} />
+                    </button>
                   </div>
                 </div>
-              ))}
+              ) : room.dj_mode ? (
+                <div className="text-[10px] font-mono text-ink-soft leading-snug px-1">
+                  DJ mode is on: the host and DJs control playback. You can add songs and vote to skip.
+                </div>
+              ) : null}
+              {listeners.map((listener, idx) => {
+                const lid = String((listener as Record<string, unknown>).user_id ?? '');
+                const listenerIsDj = Boolean(lid) && Array.isArray(room.dj_ids) && room.dj_ids.includes(lid);
+                const roleLabel = listener.is_host ? 'Host' : listenerIsDj ? 'DJ' : 'Listener';
+                return (
+                  <div key={lid || idx} className="flex items-center gap-3 border-2 border-ink rounded-xl p-3 bg-cream/80 shadow-[3px_3px_0_var(--color-ink)]">
+                    <div className="w-10 h-10 rounded-full border-2 border-ink bg-coral flex items-center justify-center font-bold font-mono uppercase shrink-0">
+                      {(listener.display_name || listener.email)?.[0]?.toUpperCase() || '?'}
+                    </div>
+                    <div className="overflow-hidden flex-1 min-w-0">
+                      <b className="text-xs block truncate font-mono">{listener.display_name || ((listener.email && typeof listener.email === 'string') ? listener.email.split('@')[0] : 'Anonymous')}</b>
+                      <span className={`text-[10px] font-mono ${listener.is_host || listenerIsDj ? 'text-coral font-bold' : 'text-ink-soft'}`}>{roleLabel}</span>
+                    </div>
+                    {isHost && lid && !listener.is_host && (
+                      <button
+                        type="button"
+                        disabled={roleBusy === lid}
+                        onClick={() => handleToggleDj(lid, !listenerIsDj)}
+                        className="shrink-0 rounded-lg border-2 border-ink bg-paper px-2 py-1 text-[10px] font-mono font-bold shadow-[2px_2px_0_var(--color-ink)] hover:bg-yellow/60 disabled:opacity-50"
+                      >
+                        {listenerIsDj ? 'Remove DJ' : 'Make DJ'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
               <div className="mt-4 flex justify-center">
                 {/* Invite modal button */}
                 <div data-tour="invite">
@@ -782,10 +974,10 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
             // whole tab scrolls as one region instead of splitting into a
             // shrink-0 search block + flex-1 queue list, so a tall result
             // set never gets silently clipped by the parent's overflow-hidden.
-            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden flex flex-col p-4 gap-4">
+            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain [-webkit-overflow-scrolling:touch] flex flex-col p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] gap-4">
               <div data-tour="queue-search" className="shrink-0 flex flex-col gap-2">
                 <AddPlaylistToQueue roomId={roomIdStr} />
-                <SongSearch onAddToQueue={handleAddToQueue} ytPlayerRef={ytPlayerRef} isRoomPlaying={Boolean(room.is_playing)} onPreviewStateChange={setIsPreviewing} enablePlaylistSave />
+                <SongSearch onAddToQueue={handleAddToQueue} ytPlayerRef={ytPlayerRef} isRoomPlaying={Boolean(room.is_playing)} scrollContainer={false} onPreviewStateChange={setIsPreviewing} enablePlaylistSave />
               </div>
               {queue.length > 0 && (
                 <>
@@ -798,6 +990,8 @@ export default function RoomClient({ room: initialRoom, user, tourUnseen = false
                       onPlay={handlePlaySongNow}
                       onRemove={handleRemoveFromQueue}
                       onReorder={handleReorderQueue}
+                      canControl={canControl}
+                      userId={userIdStr}
                     />
                   </div>
                 </>

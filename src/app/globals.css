@@ -137,3 +137,18 @@ main:has(.hero-root)::-webkit-scrollbar {
   from { opacity: 0; }
   to { opacity: 1; }
 }
+
+/* Emoji reactions drifting up over the room. --dx is each one's sideways drift. */
+@keyframes shore-reaction-float {
+  0%   { transform: translate(0, 0) scale(0.6); opacity: 0; }
+  12%  { opacity: 1; transform: translate(0, -20px) scale(1.15); }
+  100% { transform: translate(var(--dx, 0px), -260px) scale(1); opacity: 0; }
+}
+
+.shore-reaction {
+  animation: shore-reaction-float 2.4s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shore-reaction { animation-duration: 0.01s; }
+}

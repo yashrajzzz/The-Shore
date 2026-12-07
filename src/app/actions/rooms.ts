@@ -207,9 +207,31 @@ export async function nextQueuePosition(supabase: Awaited<ReturnType<typeof crea
   return Date.now() + Math.random();
 }
 
+type Supabase = Awaited<ReturnType<typeof createClient>>
+
+// Who may control playback in this room. Everyone can, unless the host has
+// turned on DJ mode — then only the host and the DJs they picked can; everyone
+// else votes to skip or just adds songs. If the room can't be read (or the
+// role columns don't exist yet because migration 08 hasn't run) this fails open,
+// i.e. behaves like before roles existed.
+async function getRoomAccess(supabase: Supabase, roomId: string, userId: string) {
+  const { data, error } = await supabase
+    .from('rooms')
+    .select('created_by, dj_ids, dj_mode')
+    .eq('id', roomId)
+    .maybeSingle()
+  if (error || !data) return { isHost: false, isDj: false, canControl: true }
+  const isHost = data.created_by === userId
+  const isDj = Array.isArray(data.dj_ids) && data.dj_ids.includes(userId)
+  return { isHost, isDj, canControl: !data.dj_mode || isHost || isDj }
+}
+
+const NOT_ALLOWED_MSG = 'Only the host and DJs can do that in this room'
+
 // Nothing playing: no current song, not playing. Keeps the queue itself.
 async function clearCurrentSong(supabase: Awaited<ReturnType<typeof createClient>>, roomId: string) {
   await supabase.from('rooms').update({
+    skip_votes: [],
     current_song_url: null,
     current_song_video_id: null,
     current_song_title: null,
@@ -244,6 +266,7 @@ async function setAsCurrentSong(supabase: Awaited<ReturnType<typeof createClient
   // where to resume from, and so replaying an already-played song is just
   // "point here again" rather than needing to re-insert it.
   let query = supabase.from('rooms').update({
+    skip_votes: [],
     current_song_url: song.video_url,
     current_song_video_id: song.video_id || null,
     current_song_title: song.title,
@@ -272,7 +295,12 @@ export async function playNextSong(roomId: string, endedQueueId?: string | numbe
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { error: 'Not authenticated' }
 
-  // Any authenticated user can advance to the next song
+  // A player's "song ended" report (endedQueueId set) is always allowed — it
+  // is the room moving on by itself. A manual skip needs control rights.
+  if (endedQueueId === undefined) {
+    const access = await getRoomAccess(supabase, roomId, user.id)
+    if (!access.canControl) return { error: NOT_ALLOWED_MSG }
+  }
 
   const { data: room } = await supabase
     .from('rooms')
@@ -330,6 +358,7 @@ export async function moveQueueItem(roomId: string, queueItemId: string | number
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { error: 'Not authenticated' }
   if (!Number.isFinite(newPosition)) return { error: 'Invalid position' }
+  if (!(await getRoomAccess(supabase, roomId, user.id)).canControl) return { error: NOT_ALLOWED_MSG }
 
   const { error } = await supabase
     .from('queue')
@@ -345,6 +374,7 @@ export async function reorderQueue(roomId: string, orderedIds: (string | number)
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { error: 'Not authenticated' }
+  if (!(await getRoomAccess(supabase, roomId, user.id)).canControl) return { error: NOT_ALLOWED_MSG }
 
   const updates = orderedIds.map((id, index) =>
     supabase.from('queue').update({ position: index + 1 }).eq('id', id).eq('room_id', roomId)
@@ -362,7 +392,8 @@ export async function playSongNow(roomId: string, queueItemId: string | number) 
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { error: 'Not authenticated' }
 
-  // Any authenticated user in the room can pick the next song to play
+  if (!(await getRoomAccess(supabase, roomId, user.id)).canControl) return { error: NOT_ALLOWED_MSG }
+
   const { data: song, error: qError } = await supabase
     .from('queue')
     .select('*')
@@ -381,6 +412,18 @@ export async function removeFromQueue(roomId: string, queueItemId: string | numb
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { error: 'Not authenticated' }
+
+  // In DJ mode listeners may only remove songs they added themselves.
+  const access = await getRoomAccess(supabase, roomId, user.id)
+  if (!access.canControl) {
+    const { data: row } = await supabase
+      .from('queue')
+      .select('added_by')
+      .eq('id', queueItemId)
+      .eq('room_id', roomId)
+      .maybeSingle()
+    if (!row || row.added_by !== user.id) return { error: NOT_ALLOWED_MSG }
+  }
 
   // If the song being removed is the one currently playing, move on to the
   // next queued song (or clear the player if there is none) before deleting.
@@ -436,7 +479,8 @@ export async function setPlayPause(roomId: string, isPlaying: boolean) {
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { error: 'Not authenticated' }
 
-  // Any authenticated user in the room can toggle playback.
+  if (!(await getRoomAccess(supabase, roomId, user.id)).canControl) return { error: NOT_ALLOWED_MSG }
+
   // Caller passes the desired state directly (derived from local room state,
   // which is already kept in sync via realtime) so this is a single atomic
   // write instead of a read-then-write race.
@@ -446,6 +490,62 @@ export async function setPlayPause(roomId: string, isPlaying: boolean) {
 
   if (error) return { error: error.message }
   return { success: true, is_playing: isPlaying }
+}
+
+// Cast your vote to skip the song that is playing. The caller works out how
+// many votes make a majority (it knows who is in the room) and advances the
+// room itself once it has them; this only records the vote.
+export async function voteSkip(roomId: string, queueItemId: string | number) {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) return { error: 'Not authenticated' }
+
+  const { data, error } = await supabase.rpc('cast_skip_vote', { p_room_id: roomId, p_queue_id: queueItemId })
+  if (error) return { error: error.message }
+  // No row back means the song already changed — nothing to vote on.
+  if (data === null) return { success: true, votes: [] as string[], stale: true }
+  return { success: true, votes: data as string[] }
+}
+
+export async function setDjMode(roomId: string, enabled: boolean) {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) return { error: 'Not authenticated' }
+
+  const { data, error } = await supabase
+    .from('rooms')
+    .update({ dj_mode: enabled })
+    .eq('id', roomId)
+    .eq('created_by', user.id)
+    .select('id')
+  if (error) return { error: error.message }
+  if (!data || data.length === 0) return { error: 'Only the host can change this' }
+  return { success: true }
+}
+
+export async function setDj(roomId: string, targetUserId: string, makeDj: boolean) {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) return { error: 'Not authenticated' }
+
+  const { data: room } = await supabase
+    .from('rooms')
+    .select('created_by, dj_ids')
+    .eq('id', roomId)
+    .maybeSingle()
+  if (!room) return { error: 'Room not found' }
+  if (room.created_by !== user.id) return { error: 'Only the host can change DJs' }
+  if (targetUserId === room.created_by) return { error: 'The host already has full control' }
+
+  const current: string[] = Array.isArray(room.dj_ids) ? room.dj_ids : []
+  const next = makeDj
+    ? (current.includes(targetUserId) ? current : [...current, targetUserId])
+    : current.filter(id => id !== targetUserId)
+
+  // Only the host writes dj_ids, so read-modify-write can't race another editor.
+  const { error } = await supabase.from('rooms').update({ dj_ids: next }).eq('id', roomId)
+  if (error) return { error: error.message }
+  return { success: true }
 }
 
 export async function sendMessage(roomId: string, content: string, messageId?: string) {
