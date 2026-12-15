@@ -211,7 +211,7 @@ type Supabase = Awaited<ReturnType<typeof createClient>>
 
 // Who may control playback in this room. Everyone can, unless the host has
 // turned on DJ mode — then only the host and the DJs they picked can; everyone
-// else votes to skip or just adds songs. If the room can't be read (or the
+// else just adds songs. If the room can't be read (or the
 // role columns don't exist yet because migration 08 hasn't run) this fails open,
 // i.e. behaves like before roles existed.
 async function getRoomAccess(supabase: Supabase, roomId: string, userId: string) {
@@ -231,7 +231,6 @@ const NOT_ALLOWED_MSG = 'Only the host and DJs can do that in this room'
 // Nothing playing: no current song, not playing. Keeps the queue itself.
 async function clearCurrentSong(supabase: Awaited<ReturnType<typeof createClient>>, roomId: string) {
   await supabase.from('rooms').update({
-    skip_votes: [],
     current_song_url: null,
     current_song_video_id: null,
     current_song_title: null,
@@ -266,7 +265,6 @@ async function setAsCurrentSong(supabase: Awaited<ReturnType<typeof createClient
   // where to resume from, and so replaying an already-played song is just
   // "point here again" rather than needing to re-insert it.
   let query = supabase.from('rooms').update({
-    skip_votes: [],
     current_song_url: song.video_url,
     current_song_video_id: song.video_id || null,
     current_song_title: song.title,
@@ -490,21 +488,6 @@ export async function setPlayPause(roomId: string, isPlaying: boolean) {
 
   if (error) return { error: error.message }
   return { success: true, is_playing: isPlaying }
-}
-
-// Cast your vote to skip the song that is playing. The caller works out how
-// many votes make a majority (it knows who is in the room) and advances the
-// room itself once it has them; this only records the vote.
-export async function voteSkip(roomId: string, queueItemId: string | number) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'Not authenticated' }
-
-  const { data, error } = await supabase.rpc('cast_skip_vote', { p_room_id: roomId, p_queue_id: queueItemId })
-  if (error) return { error: error.message }
-  // No row back means the song already changed — nothing to vote on.
-  if (data === null) return { success: true, votes: [] as string[], stale: true }
-  return { success: true, votes: data as string[] }
 }
 
 export async function setDjMode(roomId: string, enabled: boolean) {
