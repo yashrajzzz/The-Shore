@@ -9,6 +9,8 @@ interface SongProgressBarProps {
   compact?: boolean;
   /** Called when the user finishes seeking — broadcasts the new position to room */
   onSeek?: (seekTimeSeconds: number) => void;
+  /** Show progress but don't let this listener scrub (they lack playback control). */
+  readOnly?: boolean;
 }
 
 function formatTime(seconds: number): string {
@@ -18,7 +20,7 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-export function SongProgressBar({ ytPlayerRef, isPlaying, compact = false, onSeek }: SongProgressBarProps) {
+export function SongProgressBar({ ytPlayerRef, isPlaying, compact = false, onSeek, readOnly = false }: SongProgressBarProps) {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isSeeking, setIsSeeking] = useState(false);
@@ -172,10 +174,10 @@ export function SongProgressBar({ ytPlayerRef, isPlaying, compact = false, onSee
       {/* Progress bar */}
       <div
         ref={barRef}
-        className={`relative flex-1 h-[6px] bg-ink/10 rounded-full overflow-visible group touch-none ${hasDuration ? 'cursor-pointer' : 'cursor-default opacity-60'}`}
-        onMouseDown={hasDuration ? handleMouseDown : undefined}
-        onTouchStart={hasDuration ? handleTouchStart : undefined}
-        onPointerMove={hasDuration ? handlePointerMoveLocal : undefined}
+        className={`relative flex-1 h-[6px] bg-ink/10 rounded-full overflow-visible group touch-none ${hasDuration ? (readOnly ? 'cursor-default' : 'cursor-pointer') : 'cursor-default opacity-60'}`}
+        onMouseDown={hasDuration && !readOnly ? handleMouseDown : undefined}
+        onTouchStart={hasDuration && !readOnly ? handleTouchStart : undefined}
+        onPointerMove={hasDuration && !readOnly ? handlePointerMoveLocal : undefined}
         onPointerLeave={hasDuration ? handlePointerLeaveLocal : undefined}
       >
         {/* Track fill */}

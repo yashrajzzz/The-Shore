@@ -30,6 +30,8 @@ function QueueRow({
   isPlaying,
   onPlay,
   onRemove,
+  canControl,
+  userId,
 }: {
   item: QueueItem;
   idx: number;
@@ -37,9 +39,13 @@ function QueueRow({
   isPlaying: boolean;
   onPlay: (id: string | number) => void;
   onRemove: (id: string | number) => void;
+  canControl: boolean;
+  userId?: string;
 }) {
   const id = item.id as string | number;
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, disabled: !canControl });
+  // Listeners in a DJ-mode room can still take their own songs off the queue.
+  const canRemove = canControl || (Boolean(userId) && item.added_by === userId);
 
   // "Save to playlist" popover state, mirroring the same pattern used in
   // SongSearch — lazy-loads the user's playlists on first open.
@@ -107,22 +113,24 @@ function QueueRow({
     <div
       ref={setNodeRef}
       style={style}
-      onClick={() => onPlay(id)}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => { if (e.key === 'Enter') onPlay(id); }}
-      className={`relative group border-[1.5px] border-ink/70 rounded-xl p-2 shadow-[2px_2px_0_var(--color-ink)] flex items-center gap-2.5 cursor-pointer transition-colors min-w-0 max-w-full ${isCurrent ? 'bg-coral/15' : 'bg-paper/50 hover:bg-coral/5'}`}
-      title={isCurrent ? 'Now playing' : 'Play now'}
+      onClick={canControl ? () => onPlay(id) : undefined}
+      role={canControl ? 'button' : undefined}
+      tabIndex={canControl ? 0 : undefined}
+      onKeyDown={canControl ? (e) => { if (e.key === 'Enter') onPlay(id); } : undefined}
+      className={`relative group border-[1.5px] border-ink/70 rounded-xl p-2 shadow-[2px_2px_0_var(--color-ink)] flex items-center gap-2.5 transition-colors min-w-0 max-w-full ${canControl ? 'cursor-pointer' : ''} ${isCurrent ? 'bg-coral/15' : canControl ? 'bg-paper/50 hover:bg-coral/5' : 'bg-paper/50'}`}
+      title={isCurrent ? 'Now playing' : canControl ? 'Play now' : undefined}
     >
-      <button
-        {...attributes}
-        {...listeners}
-        onClick={(e) => e.stopPropagation()}
-        className="shrink-0 p-1 -ml-1 text-ink-soft/40 hover:text-ink-soft cursor-grab active:cursor-grabbing touch-none"
-        aria-label="Drag to reorder"
-      >
-        <GripVertical size={14} />
-      </button>
+      {canControl && (
+        <button
+          {...attributes}
+          {...listeners}
+          onClick={(e) => e.stopPropagation()}
+          className="shrink-0 p-1 -ml-1 text-ink-soft/40 hover:text-ink-soft cursor-grab active:cursor-grabbing touch-none"
+          aria-label="Drag to reorder"
+        >
+          <GripVertical size={14} />
+        </button>
+      )}
 
       {item.artwork ? (
         <div className="relative w-8 h-8 shrink-0">
@@ -152,13 +160,15 @@ function QueueRow({
       >
         <ListPlus size={14} />
       </button>
-      <button
-        onClick={(e) => { e.stopPropagation(); onRemove(id); }}
-        className="shrink-0 p-1 rounded-lg text-ink-soft/60 hover:text-coral hover:bg-coral/10 transition-colors"
-        aria-label="Remove from queue"
-      >
-        <X size={14} />
-      </button>
+      {canRemove && (
+        <button
+          onClick={(e) => { e.stopPropagation(); onRemove(id); }}
+          className="shrink-0 p-1 rounded-lg text-ink-soft/60 hover:text-coral hover:bg-coral/10 transition-colors"
+          aria-label="Remove from queue"
+        >
+          <X size={14} />
+        </button>
+      )}
 
       {isPickerOpen && (
         <div
@@ -217,6 +227,8 @@ export function QueueList({
   onPlay,
   onRemove,
   onReorder,
+  canControl = true,
+  userId,
 }: {
   queue: QueueItem[];
   currentQueueId?: string | number;
@@ -224,6 +236,9 @@ export function QueueList({
   onPlay: (id: string | number) => void;
   onRemove: (id: string | number) => void;
   onReorder: (orderedIds: (string | number)[], movedId: string | number) => void;
+  /** False for listeners in a DJ-mode room: no play-now, reorder, or removing others' songs. */
+  canControl?: boolean;
+  userId?: string;
 }) {
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
 
@@ -257,6 +272,8 @@ export function QueueList({
               isPlaying={Boolean(isPlaying)}
               onPlay={onPlay}
               onRemove={onRemove}
+              canControl={canControl}
+              userId={userId}
             />
           ))}
         </div>
