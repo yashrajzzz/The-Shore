@@ -1,4 +1,4 @@
--- Migration 08: DJ roles
+-- Migration 09: DJ roles
 -- Run this in the Supabase SQL editor. Safe to run multiple times.
 
 -- rooms: the DJs the host picked
